@@ -56,6 +56,20 @@
   }
 }
 
+// Tools that are words, not glyphs.
+.textTool {
+  font-weight: var(--gm-weight-normal, 400);
+  white-space: nowrap;
+}
+
+.tableTools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding-left: var(--gm-space-1);
+  border-left: var(--gm-border-width) solid var(--gm-color-border-subtle);
+}
+
 .linkRow {
   display: flex;
   flex-wrap: wrap;
@@ -200,5 +214,41 @@
   hr {
     border: 0;
     border-top: var(--gm-border-width) solid var(--gm-color-border-subtle);
+  }
+
+  // A table wider than the text scrolls sideways in its wrapper.
+  :global(.tableWrapper) {
+    overflow-x: auto;
+  }
+
+  table {
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  th,
+  td {
+    min-width: 3em;
+    padding: var(--gm-space-1) var(--gm-space-2);
+    border: var(--gm-border-width) solid var(--gm-color-border-strong);
+    text-align: left;
+    vertical-align: top;
+    // Unlike `anywhere`, this keeps whole words together when columns are
+    // squeezed, so the table scrolls rather than breaking words apart.
+    overflow-wrap: break-word;
+
+    > * + * {
+      margin-top: var(--gm-space-1);
+    }
+  }
+
+  th {
+    background: var(--gm-color-surface-sunken);
+    font-weight: var(--gm-weight-bold);
+  }
+
+  // Cells selected by dragging across them in the editor.
+  :global(.selectedCell) {
+    background: color-mix(in srgb, var(--gm-color-primary) 14%, transparent);
   }
 }

@@ -42,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let db = PgPoolOptions::new().max_connections(16).connect(&config.database_url).await?;
     sqlx::migrate!("./migrations").run(&db).await?;
     richtext::convert_legacy(&db).await?;
+    richtext::repair_markdown_tables(&db).await?;
 
     let storage = Storage::from_config(&config.storage)?;
     let oidc = config.oidc.clone().map(|o| Oidc::new(o, &config.public_url)).transpose()?;
