@@ -130,6 +130,7 @@ MCP client ──► POST /mcp ────────────────�
 - [x] **Work item panel** (drawer, deep-linkable via `&item=MTH-12`): inline title; state, priority, assignee, epic, dates and parent; label toggles; a rich text description; reactions; sub-items (with quick add); relations; links; attachments (upload or drag-drop, with image thumbnails); comments (rich text, ⌘↵ to send, edit and delete, bot badge); delete
   - Rich text uses a TipTap editor:
     - toolbar with active states; inline link field that accepts only web and email links (⌘K);
+    - tables (`@tiptap/extension-table`): insert from the toolbar, row and column tools while the caret is in one, Tab between cells; a wide table scrolls sideways;
     - Markdown-style shortcuts (`## `, `- `, `> `, ``` ``` ```, `**bold**`), and pasted content is reduced to the schema;
     - read-only text is rendered straight from the document as React elements (`@tiptap/static-renderer`), with no `innerHTML`.
 - [x] Project settings: details, cover and icon, labels, epics, delete (admins)
@@ -152,7 +153,8 @@ MCP client ──► POST /mcp ────────────────�
     - empty trailing paragraphs are trimmed, and a document with no content is stored as NULL;
     - nesting depth and node count are capped.
   - **Output is rendered from the tree.** The web renders React elements, and bots get Markdown. Because there's never stored markup, there's nothing to sanitize on the way out, and other formats (plain text for search, email HTML for notifications) can be added the same way.
-  - **Input** may be a document or a Markdown string, on REST and MCP alike. Markdown goes through pulldown-cmark, and single newlines become line breaks, as people expect in comments.
+  - **Input** may be a document or a Markdown string, on REST and MCP alike. Markdown goes through pulldown-cmark (CommonMark with strikethrough and tables), and single newlines become line breaks, as people expect in comments.
+  - **Tables** hold paragraphs only, so each one has a Markdown form: line breaks in a cell are written `<br>`, and column alignment is kept. Before tables were in the schema, a Markdown table was stored as a paragraph of pipes and dashes; on start-up the server turns those paragraphs into tables (`repair_markdown_tables`).
   - **Old HTML.** Migration `…0002` renamed the HTML columns to `legacy_*_html`, and on start-up the server converts any remaining rows using html5ever's tokenizer, then clears them. A later migration can drop those columns once every deployment has started once.
   - **Saving on blur.** The editor reports a change only if its own JSON changed since it last loaded. Stored documents can't be compared with the editor's JSON directly, because `jsonb` reorders keys and the server drops default attributes.
   - The editor is a stand-in until gui-mellow ships `RichTextEditor` and `RichText` (GM-13).

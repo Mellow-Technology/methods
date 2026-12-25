@@ -11,6 +11,9 @@
 //!   [`to_markdown`] renders one back for bots to read.
 //! - [`from_html`] converts the HTML stored before this change; see
 //!   [`convert_legacy`].
+//! - [`repair_tables`] turns Markdown tables that were stored as plain text,
+//!   before tables were part of the schema, into tables; see
+//!   [`repair_markdown_tables`].
 //!
 //! Output formats are rendered from the tree, so there's never stored markup
 //! to sanitize.
@@ -21,7 +24,7 @@ use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag as MdTag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag as MdTag, TagEnd};
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -34,6 +37,12 @@ const MAX_NODES: usize = 20_000;
 enum Content {
     Blocks,
     ListItems,
+    /// Tables: rows only.
+    Rows,
+    /// Table rows: header and body cells only.
+    Cells,
+    /// Table cells: paragraphs only, so a table always has a Markdown form.
+    Paragraphs,
     Inline,
     /// Code blocks: unmarked text only.
     Text,
@@ -44,6 +53,9 @@ fn content_of(ty: &str) -> Option<Content> {
     Some(match ty {
         "doc" | "blockquote" | "listItem" => Content::Blocks,
         "bulletList" | "orderedList" => Content::ListItems,
+        "table" => Content::Rows,
+        "tableRow" => Content::Cells,
+        "tableHeader" | "tableCell" => Content::Paragraphs,
         "paragraph" | "heading" => Content::Inline,
         "codeBlock" => Content::Text,
         "horizontalRule" | "hardBreak" | "text" => Content::Leaf,
@@ -54,7 +66,14 @@ fn content_of(ty: &str) -> Option<Content> {
 fn is_block(ty: &str) -> bool {
     matches!(
         ty,
-        "paragraph" | "heading" | "blockquote" | "bulletList" | "orderedList" | "codeBlock" | "horizontalRule"
+        "paragraph"
+            | "heading"
+            | "blockquote"
+            | "bulletList"
+            | "orderedList"
+            | "codeBlock"
+            | "horizontalRule"
+            | "table"
     )
 }
 
@@ -62,6 +81,9 @@ fn allowed_in(parent: Content, ty: &str) -> bool {
     match parent {
         Content::Blocks => is_block(ty),
         Content::ListItems => ty == "listItem",
+        Content::Rows => ty == "tableRow",
+        Content::Cells => matches!(ty, "tableHeader" | "tableCell"),
+        Content::Paragraphs => ty == "paragraph",
         Content::Inline => matches!(ty, "text" | "hardBreak"),
         Content::Text => ty == "text",
         Content::Leaf => false,
@@ -118,6 +140,21 @@ fn sanitize_node(v: &Value, depth: usize, count: &mut usize) -> Result<Option<Va
                 !l.is_empty() && l.len() <= 32 && l.chars().all(|c| c.is_ascii_alphanumeric() || "_+#.-".contains(c))
             });
             out.insert("attrs".into(), json!({ "language": lang }));
+        }
+        "tableHeader" | "tableCell" => {
+            // Defaults are left out, as the editor fills them in.
+            let mut a = Map::new();
+            for k in ["colspan", "rowspan"] {
+                if let Some(n) = attr(k).and_then(Value::as_u64).filter(|n| *n > 1) {
+                    a.insert(k.into(), n.min(100).into());
+                }
+            }
+            if let Some(align) = attr("align").and_then(Value::as_str).filter(|a| matches!(*a, "left" | "center" | "right")) {
+                a.insert("align".into(), align.into());
+            }
+            if !a.is_empty() {
+                out.insert("attrs".into(), Value::Object(a));
+            }
         }
         _ => {}
     }
@@ -176,8 +213,8 @@ fn sanitize_node(v: &Value, depth: usize, count: &mut usize) -> Result<Option<Va
     // Containers that ProseMirror requires to be non-empty.
     let empty = out.get("content").is_none();
     match ty {
-        "bulletList" | "orderedList" | "blockquote" if empty => return Ok(None),
-        "listItem" if empty => {
+        "bulletList" | "orderedList" | "blockquote" | "table" | "tableRow" if empty => return Ok(None),
+        "listItem" | "tableHeader" | "tableCell" if empty => {
             out.insert("content".into(), json!([{ "type": "paragraph" }]));
         }
         _ => {}
@@ -384,11 +421,18 @@ impl Builder {
 
 // ---- Markdown ---------------------------------------------------------------
 
-/// Builds a document from Markdown (CommonMark with strikethrough). Single
-/// newlines are kept as line breaks, as people expect in comments.
+/// Builds a document from Markdown (CommonMark with strikethrough and
+/// tables). Single newlines are kept as line breaks, as people expect in
+/// comments, and so is `<br>`, the only way to break a line in a table cell.
 pub fn from_markdown(md: &str) -> Value {
     let mut b = Builder::new();
-    for event in Parser::new_ext(md.trim(), Options::ENABLE_STRIKETHROUGH) {
+    // The table being read: its columns' alignment, whether we're in its
+    // header, and the column the next cell belongs to.
+    let mut aligns: Vec<Alignment> = vec![];
+    let mut in_head = false;
+    let mut col = 0;
+    let cell = |in_head: bool| if in_head { "tableHeader" } else { "tableCell" };
+    for event in Parser::new_ext(md.trim(), Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         match event {
             Event::Start(tag) => match tag {
                 MdTag::Paragraph => b.open("paragraph", None),
@@ -413,7 +457,31 @@ pub fn from_markdown(md: &str) -> Value {
                 MdTag::Link { dest_url, .. } => {
                     b.push_mark(json!({ "type": "link", "attrs": { "href": dest_url.to_string() } }))
                 }
-                _ => {} // images become their alt text; tables etc. aren't enabled
+                MdTag::Table(a) => {
+                    aligns = a;
+                    b.open("table", None);
+                }
+                // pulldown-cmark puts the header's cells straight in the head.
+                MdTag::TableHead => {
+                    in_head = true;
+                    col = 0;
+                    b.open("tableRow", None);
+                }
+                MdTag::TableRow => {
+                    col = 0;
+                    b.open("tableRow", None);
+                }
+                MdTag::TableCell => {
+                    let align = match aligns.get(col) {
+                        Some(Alignment::Left) => Some("left"),
+                        Some(Alignment::Center) => Some("center"),
+                        Some(Alignment::Right) => Some("right"),
+                        _ => None,
+                    };
+                    col += 1;
+                    b.open(cell(in_head), align.map(|a| json!({ "align": a })));
+                }
+                _ => {} // images become their alt text; footnotes etc. aren't enabled
             },
             Event::End(tag) => match tag {
                 TagEnd::Paragraph => b.close("paragraph"),
@@ -439,8 +507,18 @@ pub fn from_markdown(md: &str) -> Value {
                 TagEnd::Strong => b.pop_mark("bold"),
                 TagEnd::Strikethrough => b.pop_mark("strike"),
                 TagEnd::Link => b.pop_mark("link"),
+                TagEnd::Table => b.close("table"),
+                TagEnd::TableHead => {
+                    b.close("tableRow");
+                    in_head = false;
+                }
+                TagEnd::TableRow => b.close("tableRow"),
+                TagEnd::TableCell => b.close(cell(in_head)),
                 _ => {}
             },
+            Event::InlineHtml(t) if matches!(t.trim().to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") => {
+                b.hard_break()
+            }
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => b.text(&t),
             Event::Code(t) => {
                 b.push_mark(json!({ "type": "code" }));
@@ -525,8 +603,111 @@ fn block_md(node: &Value, out: &mut String) {
             out.push_str(&format!("```{lang}\n{code}\n```\n"));
         }
         "horizontalRule" => out.push_str("---\n"),
+        "table" => {
+            // Markdown tables always have a header, so the first row is one
+            // whatever its cells are.
+            for (r, row) in children(node).iter().enumerate() {
+                out.push('|');
+                for cell in children(row) {
+                    out.push(' ');
+                    out.push_str(&cell_md(cell));
+                    out.push_str(" |");
+                }
+                out.push('\n');
+                if r == 0 {
+                    out.push('|');
+                    for cell in children(row) {
+                        out.push_str(match cell.pointer("/attrs/align").and_then(Value::as_str) {
+                            Some("left") => " :--- |",
+                            Some("center") => " :---: |",
+                            Some("right") => " ---: |",
+                            _ => " --- |",
+                        });
+                    }
+                    out.push('\n');
+                }
+            }
+        }
         _ => {}
     }
+}
+
+/// A table cell on one line: its paragraphs and line breaks become `<br>`.
+fn cell_md(cell: &Value) -> String {
+    children(cell).iter().map(inline_md).collect::<Vec<_>>().join("<br>").replace('\n', "<br>").replace('|', "\\|")
+}
+
+// ---- Tables stored as text ----------------------------------------------------
+
+/// True for the row of dashes under a Markdown table's header.
+fn is_delimiter_row(line: &str) -> bool {
+    let l = line.trim();
+    l.contains('-') && l.contains('|') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// The blocks a paragraph should have been, if its text is a Markdown table
+/// (perhaps with lines of ordinary text before it).
+fn table_from_paragraph(p: &Value) -> Option<Vec<Value>> {
+    let md = inline_md(p);
+    let mut lines: Vec<&str> = md.lines().collect();
+    let header = (1..lines.len()).find(|&i| is_delimiter_row(lines[i]) && lines[i - 1].contains('|'))? - 1;
+    // A table can't start in the middle of a paragraph: give it its own.
+    if header > 0 {
+        lines.insert(header, "");
+    }
+    let parsed = from_markdown(&lines.join("\n"));
+    let blocks = children(&parsed);
+    blocks.iter().any(|b| b["type"] == "table").then(|| blocks.to_vec())
+}
+
+/// Before tables were part of the schema, a Markdown table was stored as a
+/// paragraph of pipes and dashes. This turns those paragraphs into tables,
+/// leaving everything else as it is, and says whether it changed anything.
+pub fn repair_tables(node: &mut Value) -> bool {
+    let blocks = node.get("type").and_then(Value::as_str).and_then(content_of) == Some(Content::Blocks);
+    let Some(Value::Array(kids)) = node.get_mut("content") else { return false };
+    let mut changed = false;
+    let mut out = Vec::with_capacity(kids.len());
+    for mut kid in kids.drain(..) {
+        if blocks && kid["type"] == "paragraph" {
+            if let Some(parsed) = table_from_paragraph(&kid) {
+                out.extend(parsed);
+                changed = true;
+                continue;
+            }
+        }
+        changed |= repair_tables(&mut kid);
+        out.push(kid);
+    }
+    *kids = out;
+    changed
+}
+
+/// Repairs descriptions and comments written before tables were supported
+/// (see [`repair_tables`]). Runs at start-up; a repaired row no longer has a
+/// row of dashes in its text, so it isn't looked at again.
+pub async fn repair_markdown_tables(db: &PgPool) -> anyhow::Result<()> {
+    let mut repaired = 0;
+    for (table, column) in [("work_items_all", "description"), ("comments_all", "body")] {
+        let rows: Vec<(Uuid, Value)> =
+            sqlx::query_as(&format!(r"SELECT id, {column} FROM {table} WHERE {column}::text ~ '-[ :]*\|'"))
+                .fetch_all(db)
+                .await?;
+        for (id, mut doc) in rows {
+            if repair_tables(&mut doc) {
+                sqlx::query(&format!("UPDATE {table} SET {column} = $2 WHERE id = $1"))
+                    .bind(id)
+                    .bind(doc)
+                    .execute(db)
+                    .await?;
+                repaired += 1;
+            }
+        }
+    }
+    if repaired > 0 {
+        tracing::info!(repaired, "turned Markdown tables stored as text into tables");
+    }
+    Ok(())
 }
 
 fn inline_md(node: &Value) -> String {
@@ -732,6 +913,52 @@ mod tests {
         let md = "## Plan\n\nSome **bold** and _italic_ text with a [link](https://example.com).\n\n- one\n- two\n  - nested\n\n1. first\n2. second\n\n> quoted\n\n```rust\nfn main() {}\n```\n\n---\n\nline one\nline two";
         let doc = from_markdown(md);
         assert_eq!(to_markdown(&doc), md);
+    }
+
+    #[test]
+    fn tables_round_trip() {
+        let md = "Results:\n\n| Name | Qty | Note |\n| :--- | ---: | --- |\n| **apple** | 1 | a \\| b<br>next |\n| pear | 2 |  |\n\nDone";
+        let doc = from_markdown(md);
+        let table = &children(&doc)[1];
+        assert_eq!(table["type"], "table");
+        let rows = children(table);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(children(&rows[0])[1], json!({ "type": "tableHeader", "attrs": { "align": "right" }, "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Qty" }] }
+        ]}));
+        assert_eq!(children(&rows[1])[2]["type"], "tableCell");
+        // An empty cell still holds a paragraph, as the editor requires.
+        assert_eq!(children(&rows[2])[2], json!({ "type": "tableCell", "content": [{ "type": "paragraph" }] }));
+        assert_eq!(to_markdown(&doc), md);
+        assert_eq!(sanitize(&doc).unwrap(), doc);
+    }
+
+    #[test]
+    fn repairs_tables_stored_as_text() {
+        // What from_markdown made of a table before tables were enabled.
+        let para = |lines: &[&str]| {
+            let mut content = vec![];
+            for (i, l) in lines.iter().enumerate() {
+                if i > 0 {
+                    content.push(json!({ "type": "hardBreak" }));
+                }
+                content.push(json!({ "type": "text", "text": l }));
+            }
+            json!({ "type": "paragraph", "content": content })
+        };
+        let mut doc = json!({ "type": "doc", "content": [
+            para(&["Before | not a table"]),
+            para(&["Timings:", "| Step | ms |", "|---|---:|", "| parse | 12 |"]),
+            { "type": "bulletList", "content": [{ "type": "listItem", "content": [para(&["a | b", "--- | ---", "1 | 2"])] }] },
+        ]});
+        assert!(repair_tables(&mut doc));
+        assert_eq!(
+            to_markdown(&doc),
+            "Before | not a table\n\nTimings:\n\n| Step | ms |\n| --- | ---: |\n| parse | 12 |\n\n- | a | b |\n  | --- | --- |\n  | 1 | 2 |"
+        );
+        assert_eq!(sanitize(&doc).unwrap(), doc);
+        // Nothing left to do the second time.
+        assert!(!repair_tables(&mut doc));
     }
 
     #[test]

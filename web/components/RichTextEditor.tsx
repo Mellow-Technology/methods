@@ -47,6 +47,24 @@ const TOOLS: Tool[] = [
   { name: "orderedList", label: "1.", title: "Numbered list", run: (e) => e.chain().focus().toggleOrderedList().run(), active: (e) => e.isActive("orderedList") },
   { name: "blockquote", label: "❝", title: "Quote", run: (e) => e.chain().focus().toggleBlockquote().run(), active: (e) => e.isActive("blockquote") },
   { name: "codeBlock", label: "</>", title: "Code block", run: (e) => e.chain().focus().toggleCodeBlock().run(), active: (e) => e.isActive("codeBlock") },
+  {
+    name: "table",
+    label: "▦",
+    title: "Table",
+    run: (e) => {
+      if (!e.isActive("table")) e.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
+    },
+    active: (e) => e.isActive("table"),
+  },
+];
+
+/** Shown while the caret is in a table. Tab moves between cells and adds a row at the end. */
+const TABLE_TOOLS: { label: string; title: string; run: (e: Editor) => void }[] = [
+  { label: "+ Row", title: "Add a row below", run: (e) => e.chain().focus().addRowAfter().run() },
+  { label: "+ Column", title: "Add a column to the right", run: (e) => e.chain().focus().addColumnAfter().run() },
+  { label: "− Row", title: "Delete this row", run: (e) => e.chain().focus().deleteRow().run() },
+  { label: "− Column", title: "Delete this column", run: (e) => e.chain().focus().deleteColumn().run() },
+  { label: "Delete table", title: "Delete the table", run: (e) => e.chain().focus().deleteTable().run() },
 ];
 
 /**
@@ -195,6 +213,22 @@ export const RichTextEditor = forwardRef<RichTextHandle, Props>(function RichTex
         >
           🔗
         </button>
+        {active?.table && (
+          <span className={styles.tableTools} role="group" aria-label="Table">
+            {TABLE_TOOLS.map((t) => (
+              <button
+                key={t.label}
+                type="button"
+                title={t.title}
+                className={`${styles.tool} ${styles.textTool}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => editor && t.run(editor)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </span>
+        )}
       </div>
 
       {linkDraft !== null && (

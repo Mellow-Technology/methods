@@ -1,4 +1,5 @@
 import type { Extensions, JSONContent } from "@tiptap/core";
+import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import StarterKit from "@tiptap/starter-kit";
 
 /**
@@ -39,6 +40,12 @@ export const richTextExtensions: Extensions = [
       HTMLAttributes: { rel: "noopener noreferrer nofollow", target: "_blank" },
     },
   }),
+  // The wrapper lets a wide table scroll sideways instead of stretching the page.
+  Table.configure({ renderWrapper: true }),
+  TableRow,
+  // Cells hold paragraphs only, so every table has a Markdown form for bots.
+  TableHeader.extend({ content: "paragraph+" }),
+  TableCell.extend({ content: "paragraph+" }),
 ];
 
 /** True when a document has nothing worth keeping (just empty paragraphs). */
